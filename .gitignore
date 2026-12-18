@@ -1,4 +1,4 @@
-bank.db
+bank.db*
 __pycache__/
 *.pem
 *.key
