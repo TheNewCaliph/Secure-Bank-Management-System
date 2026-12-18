@@ -246,15 +246,20 @@ def applyTransaction(type, srcAccountId, dstAccountId, amount):
 
 
 def getTransactions(accountId):
-    """Return transactions involving accountId, newest first."""
+    """Return transactions involving accountId, newest first, with account numbers."""
     conn = _getConn()
     try:
         rows = conn.execute(
             """
-            SELECT seq, type, srcAccount, dstAccount, amount, createdAt
-            FROM transactions
-            WHERE srcAccount = ? OR dstAccount = ?
-            ORDER BY seq DESC;
+            SELECT t.seq, t.type, t.srcAccount, t.dstAccount,
+                   src.accountNo AS fromAccountNo,
+                   dst.accountNo AS toAccountNo,
+                   t.amount, t.createdAt
+            FROM transactions t
+            LEFT JOIN accounts src ON src.accountId = t.srcAccount
+            LEFT JOIN accounts dst ON dst.accountId = t.dstAccount
+            WHERE t.srcAccount = ? OR t.dstAccount = ?
+            ORDER BY t.seq DESC;
             """,
             (accountId, accountId),
         ).fetchall()
