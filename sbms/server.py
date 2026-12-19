@@ -1,0 +1,231 @@
+"""SBMS socket server (Stage 1, basic system).
+
+Listens on 0.0.0.0:5050, serves each client in its own thread, creates and
+checks sessions, routes every action to its handler and writes one audit row
+per request. Handlers check roles themselves (see the work plan contract).
+"""
+
+import importlib
+import secrets
+import socket
+import threading
+import traceback
+
+try:
+    import database
+    from protocol import sendMsg, recvMsg
+except ImportError:
+    from . import database
+    from .protocol import sendMsg, recvMsg
+
+HOST = "0.0.0.0"
+PORT = 5050
+
+ERROR_CODES = {
+    "BAD_REQUEST",
+    "NOT_LOGGED_IN",
+    "ACCESS_DENIED",
+    "INVALID_LOGIN",
+    "NOT_FOUND",
+    "INSUFFICIENT_FUNDS",
+    "DUPLICATE_USER",
+}
+
+# token -> {"userId": int, "role": str}
+sessions = {}
+sessionsLock = threading.Lock()
+
+
+def fail(code):
+    return {"ok": False, "error": code}
+
+
+def importModule(name):
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        if not __package__:
+            raise
+        return importlib.import_module(f".{name}", __package__)
+
+
+def loadHandlers():
+    """Merge bankHandlers and authHandlers. A missing or broken file is skipped
+    with a warning so the server still starts before integration."""
+    handlers = {}
+    for name in ("bankHandlers", "authHandlers"):
+        try:
+            table = getattr(importModule(name), name)
+            if not isinstance(table, dict):
+                raise TypeError(f"{name} is not a dict")
+            handlers.update(table)
+        except Exception as exc:
+            print(f"[server] WARNING: {name} not loaded ({exc!r}); its actions return BAD_REQUEST")
+    return handlers
+
+
+handlers = loadHandlers()
+
+
+# ---------- sessions ----------
+
+def createSession(userId, role):
+    token = secrets.token_hex(16)
+    with sessionsLock:
+        sessions[token] = {"userId": userId, "role": role}
+    return token
+
+
+def getSession(token):
+    if not isinstance(token, str):
+        return None
+    with sessionsLock:
+        session = sessions.get(token)
+        return dict(session) if session else None
+
+
+def deleteSession(token):
+    with sessionsLock:
+        sessions.pop(token, None)
+
+
+def updateSessionRoles(userId, role):
+    """After changeRole, live sessions of that user get the new role."""
+    with sessionsLock:
+        for session in sessions.values():
+            if session["userId"] == userId:
+                session["role"] = role
+
+
+# ---------- audit ----------
+
+def auditTarget(action, data):
+    """Short description of what the request acted on. Never includes passwords."""
+    if not isinstance(data, dict):
+        return None
+    if action == "transfer":
+        return f"{data.get('fromAccountNo')}->{data.get('toAccountNo')}"
+    for key in ("accountNo", "username", "userId"):
+        if data.get(key) is not None:
+            return str(data[key])
+    return None
+
+
+def writeAudit(userId, role, action, target, result):
+    try:
+        database.addAudit(userId, role, action, target, result)
+    except Exception as exc:
+        print(f"[server] audit write failed: {exc!r}")
+
+
+# ---------- dispatch ----------
+
+def callHandler(action, session, data):
+    """Run a handler and make sure what comes back fits the contract."""
+    try:
+        resp = handlers[action](session, data)
+    except Exception:
+        print(f"[server] handler '{action}' raised:\n{traceback.format_exc()}")
+        return fail("BAD_REQUEST")
+    if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
+        print(f"[server] handler '{action}' returned an invalid response: {resp!r}")
+        return fail("BAD_REQUEST")
+    if resp["ok"]:
+        if not isinstance(resp.get("data"), dict):
+            resp = {"ok": True, "data": {}}
+        return resp
+    if resp.get("error") not in ERROR_CODES:
+        print(f"[server] handler '{action}' returned unknown error {resp.get('error')!r}")
+        return fail("BAD_REQUEST")
+    return {"ok": False, "error": resp["error"]}
+
+
+def handleRequest(req):
+    """Process one request dict and return the response dict. Writes one audit row."""
+    action = req.get("action") if isinstance(req, dict) else None
+    token = req.get("session") if isinstance(req, dict) else None
+    data = req.get("data") if isinstance(req, dict) else None
+    if data is None:
+        data = {}
+
+    session = getSession(token)
+    auditUser = session["userId"] if session else None
+    auditRole = session["role"] if session else None
+    auditAction = action if isinstance(action, str) and action else "<invalid>"
+
+    if not isinstance(req, dict) or not isinstance(action, str) or not isinstance(data, dict):
+        resp = fail("BAD_REQUEST")
+    elif action == "login":
+        resp = doLogin(data)
+        if resp["ok"]:
+            auditUser, auditRole = resp["data"]["userId"], resp["data"]["role"]
+    elif session is None:
+        resp = fail("NOT_LOGGED_IN")
+    elif action == "logout":
+        resp = callHandler(action, session, data) if action in handlers else {"ok": True, "data": {}}
+        if resp["ok"]:
+            deleteSession(token)
+    elif action not in handlers:
+        resp = fail("BAD_REQUEST")
+    else:
+        resp = callHandler(action, session, data)
+        if resp["ok"] and action == "changeRole":
+            updateSessionRoles(data.get("userId"), data.get("role"))
+
+    target = auditTarget(action, data) if isinstance(data, dict) else None
+    writeAudit(auditUser, auditRole, auditAction, target, "OK" if resp["ok"] else resp["error"])
+    return resp
+
+
+def doLogin(data):
+    if "login" not in handlers:
+        return fail("BAD_REQUEST")
+    resp = callHandler("login", None, data)
+    if not resp["ok"]:
+        return resp
+    userId, role = resp["data"].get("userId"), resp["data"].get("role")
+    if userId is None or role not in ("customer", "teller", "admin"):
+        print(f"[server] login handler returned no userId/role: {resp!r}")
+        return fail("BAD_REQUEST")
+    resp["data"]["session"] = createSession(userId, role)
+    return resp
+
+
+# ---------- networking ----------
+
+def serveClient(conn, addr):
+    print(f"[server] connected {addr[0]}:{addr[1]}")
+    try:
+        with conn:
+            while True:
+                try:
+                    req = recvMsg(conn)
+                except (ConnectionError, OSError):
+                    break
+                except ValueError:  # bad JSON or bad UTF-8 in a well-framed message
+                    req = None
+                sendMsg(conn, handleRequest(req))
+    except Exception:
+        print(f"[server] error with {addr[0]}:{addr[1]}:\n{traceback.format_exc()}")
+    print(f"[server] disconnected {addr[0]}:{addr[1]}")
+
+
+def main(host=HOST, port=PORT):
+    database.initDb()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, port))
+    listener.listen()
+    print(f"[server] listening on {host}:{port} ({len(handlers)} actions loaded)")
+    try:
+        while True:
+            conn, addr = listener.accept()
+            threading.Thread(target=serveClient, args=(conn, addr), daemon=True).start()
+    except KeyboardInterrupt:
+        print("\n[server] shutting down")
+    finally:
+        listener.close()
+
+
+if __name__ == "__main__":
+    main()
