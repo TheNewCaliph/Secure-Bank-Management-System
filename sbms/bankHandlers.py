@@ -23,7 +23,7 @@ except ImportError:
 MAX_AMOUNT = 10 ** 12
 
 ACCOUNT_NO_RE = re.compile(r"[0-9]{10}")
-CNIC_RE = re.compile(r"[0-9]{13}")  # 13 digits, no dashes
+CNIC_RE = re.compile(r"[0-9]{5}-?[0-9]{7}-?[0-9]"
 
 # database.applyTransaction does no checks, so "read balance, then apply" must
 # not interleave between two client threads (that would allow a double spend).
