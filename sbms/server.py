@@ -1,8 +1,9 @@
-"""SBMS socket server (Stage 1, basic system).
+"""SBMS socket server.
 
 Listens on 0.0.0.0:5050, serves each client in its own thread, creates and
-checks sessions, routes every action to its handler and writes one audit row
-per request. Handlers check roles themselves (see the work plan contract).
+checks sessions, enforces role-based access control (ALLOWED_ROLES), alerts
+account owners on ACCESS_DENIED, routes actions to handlers and writes one
+audit row per request.
 """
 
 import importlib
@@ -29,6 +30,26 @@ ERROR_CODES = {
     "NOT_FOUND",
     "INSUFFICIENT_FUNDS",
     "DUPLICATE_USER",
+    "OTP_REQUIRED",
+    "INVALID_OTP",
+    "ACCOUNT_LOCKED",
+    "BAD_SIGNATURE",
+}
+
+ALLOWED_ROLES = {
+    "logout": {"customer", "teller", "admin"},
+    "registerKey": {"customer", "teller", "admin"},
+    "createUser": {"admin"},
+    "listUsers": {"admin"},
+    "changeRole": {"admin"},
+    "viewAuditLog": {"admin"},
+    "openAccount": {"teller"},
+    "viewBalance": {"customer", "teller"},
+    "myAccounts": {"customer"},
+    "deposit": {"customer"},
+    "withdraw": {"customer"},
+    "transfer": {"customer"},
+    "history": {"customer"},
 }
 
 # token -> {"userId": int, "role": str}
@@ -118,6 +139,33 @@ def writeAudit(userId, role, action, target, result):
         print(f"[server] audit write failed: {exc!r}")
 
 
+def alertDeniedAccess(session, action, data):
+    """Notify the account owner when another user gets ACCESS_DENIED on their account."""
+    try:
+        if not hasattr(database, "addAlert") or not isinstance(data, dict):
+            return
+        accountNo = data.get("accountNo") or data.get("fromAccountNo")
+        if not isinstance(accountNo, str) or not accountNo:
+            return
+        account = database.getAccountByNo(accountNo)
+        if not isinstance(account, dict):
+            return
+        ownerUserId = account.get("userId")
+        callerUserId = session.get("userId") if isinstance(session, dict) else None
+        if ownerUserId is None or ownerUserId == callerUserId:
+            return
+        callerLabel = str(callerUserId) if callerUserId is not None else "unknown"
+        if callerUserId is not None and hasattr(database, "getUserById"):
+            caller = database.getUserById(callerUserId)
+            if isinstance(caller, dict) and caller.get("username"):
+                callerLabel = caller["username"]
+        callerRole = session.get("role", "unknown") if isinstance(session, dict) else "unknown"
+        message = f"Denied {action} on your account {accountNo} by user {callerLabel} ({callerRole})"
+        database.addAlert(ownerUserId, message)
+    except Exception as exc:
+        print(f"[server] alert write failed: {exc!r}")
+
+
 # ---------- dispatch ----------
 
 def callHandler(action, session, data):
@@ -161,6 +209,10 @@ def handleRequest(req):
             auditUser, auditRole = resp["data"]["userId"], resp["data"]["role"]
     elif session is None:
         resp = fail("NOT_LOGGED_IN")
+    elif action not in ALLOWED_ROLES:
+        resp = fail("BAD_REQUEST")
+    elif session.get("role") not in ALLOWED_ROLES[action]:
+        resp = fail("ACCESS_DENIED")
     elif action == "logout":
         resp = callHandler(action, session, data) if action in handlers else {"ok": True, "data": {}}
         if resp["ok"]:
@@ -171,6 +223,9 @@ def handleRequest(req):
         resp = callHandler(action, session, data)
         if resp["ok"] and action == "changeRole":
             updateSessionRoles(data.get("userId"), data.get("role"))
+
+    if not resp["ok"] and resp.get("error") == "ACCESS_DENIED":
+        alertDeniedAccess(session, action, data)
 
     target = auditTarget(action, data) if isinstance(data, dict) else None
     writeAudit(auditUser, auditRole, auditAction, target, "OK" if resp["ok"] else resp["error"])
