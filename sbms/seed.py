@@ -1,7 +1,9 @@
 try:
     import database
+    import security
 except ImportError:
     from . import database
+    from . import security
 
 DEMO_USERS = [
     ("admin", "admin123", "admin", None),
@@ -11,8 +13,20 @@ DEMO_USERS = [
 ]
 
 
+def _ensureKeys():
+    try:
+        from setupKeys import setupKeys
+    except ImportError:
+        from .setupKeys import setupKeys
+
+    required = ("bank_private.pem", "bank_public.pem", "db.key", "hmac.key")
+    if not all((security.KEYS_DIR / name).is_file() for name in required):
+        setupKeys(security.KEYS_DIR)
+
+
 def seed():
-    """Initialize bank.db and populate demo users and opening accounts."""
+    """Initialize bank.db and safely populate the Stage 2 demo data."""
+    _ensureKeys()
     database.initDb()
 
     for username, password, role, accountInfo in DEMO_USERS:
