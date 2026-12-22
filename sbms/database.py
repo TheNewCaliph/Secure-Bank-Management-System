@@ -1,7 +1,6 @@
 import os
 import secrets
 import sqlite3
-import hmac
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -10,26 +9,6 @@ except ImportError:
     from . import security
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bank.db")
-
-
-_stdlibCompareDigest = hmac.compare_digest
-
-
-def _stage2CompareDigest(left, right):
-    """Compatibility for Stage 1 handlers that compare password bytes directly."""
-    try:
-        leftText = left.decode("utf-8") if isinstance(left, bytes) else str(left)
-        rightText = right.decode("utf-8") if isinstance(right, bytes) else str(right)
-        if leftText.startswith("$2"):
-            return security.checkPassword(rightText, leftText)
-        if rightText.startswith("$2"):
-            return security.checkPassword(leftText, rightText)
-    except (AttributeError, UnicodeDecodeError):
-        pass
-    return _stdlibCompareDigest(left, right)
-
-
-hmac.compare_digest = _stage2CompareDigest
 
 
 def _getConn():

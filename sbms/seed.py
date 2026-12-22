@@ -6,10 +6,10 @@ except ImportError:
     from . import security
 
 DEMO_USERS = [
-    ("admin", "admin123", "admin", None),
-    ("teller1", "teller123", "teller", None),
-    ("ali", "ali123", "customer", ("42101-0000001-1", 50000)),
-    ("sara", "sara123", "customer", ("42101-0000002-2", 50000)),
+    ("admin", "admin123", "admin", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXA", None),
+    ("teller1", "teller123", "teller", "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLB", None),
+    ("ali", "ali123", "customer", "MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LC", ("42101-0000001-1", 50000)),
+    ("sara", "sara123", "customer", "NB2W45DFOIZA23LPNB2W45DFOIZA23LD", ("42101-0000002-2", 50000)),
 ]
 
 
@@ -29,14 +29,21 @@ def seed():
     _ensureKeys()
     database.initDb()
 
-    for username, password, role, accountInfo in DEMO_USERS:
+    for username, password, role, totpSecret, accountInfo in DEMO_USERS:
         existing = database.getUserByUsername(username)
         if existing is None:
             userId = database.createUser(username, password, role)
             print(f"Created user '{username}' ({role}) -> userId={userId}")
+            currentSecret = None
         else:
             userId = existing["userId"]
             print(f"User '{username}' already exists -> userId={userId}")
+            currentSecret = existing.get("totpSecret")
+
+        if not currentSecret:
+            database.setTotpSecret(userId, totpSecret)
+            currentSecret = totpSecret
+        print(f"  TOTP secret for '{username}': {currentSecret}")
 
         if accountInfo is not None:
             cnic, openingBalance = accountInfo
