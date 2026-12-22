@@ -1,6 +1,6 @@
 """SQL injection demo (Stage 2). Owner: Shifa.
 
-Two login functions that run the same query against bank.db:
+Two login functions that run the same query against a temporary SQLite database:
 
   loginV1Vulnerable  builds the SQL by joining strings, so input such as
                      ' OR '1'='1 changes the meaning of the query.
@@ -8,29 +8,74 @@ Two login functions that run the same query against bank.db:
                      only ever data and never becomes SQL.
 
 This file is a standalone demo: it is not an action in the server contract and
-nothing else imports it. It only reads bank.db (run seed.py first).
+nothing else imports it. It creates its own temporary SQLite database at startup
+and removes it at the end, never reading or writing bank.db. Plain passwords are
+stored in that temporary database only to illustrate SQL injection on a
+WHERE username = ... AND password = ... query; the real SBMS login stores and
+verifies bcrypt password hashes.
 
 Usage, from inside sbms/:
     python sqliDemo.py                 run the full demo (exit code 0 = v1 fell, v2 held)
     python sqliDemo.py USER PASSWORD   try one username/password pair on both versions
 """
 
+import atexit
 import os
 import sqlite3
 import sys
-
-try:
-    import database
-except ImportError:
-    from . import database
+import tempfile
 
 COLUMNS = "userId, username, role"
 
+DEMO_USERS = [
+    ("admin", "admin123", "admin"),
+    ("teller1", "teller123", "teller"),
+    ("ali", "ali123", "customer"),
+    ("sara", "sara123", "customer"),
+]
+
+_demoDbPath = None
+
+
+def _createDemoDb():
+    fd, path = tempfile.mkstemp(prefix="sbms_sqli_demo_", suffix=".db")
+    os.close(fd)
+    conn = sqlite3.connect(path, timeout=10.0)
+    try:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE users (
+                    userId   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password TEXT NOT NULL,
+                    role     TEXT NOT NULL
+                );
+                """
+            )
+            conn.executemany(
+                "INSERT INTO users (username, password, role) VALUES (?, ?, ?);",
+                DEMO_USERS,
+            )
+    finally:
+        conn.close()
+    return path
+
+
+def _removeDemoDb(path):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
 
 def _connect():
-    if not os.path.exists(database.DB_PATH):
-        raise FileNotFoundError("bank.db not found: run 'python seed.py' first")
-    conn = sqlite3.connect(database.DB_PATH, timeout=10.0)
+    global _demoDbPath
+    if _demoDbPath is None or not os.path.exists(_demoDbPath):
+        _demoDbPath = _createDemoDb()
+        atexit.register(_removeDemoDb, _demoDbPath)
+    conn = sqlite3.connect(_demoDbPath, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -116,23 +161,24 @@ def runDemo():
     if allGood:
         print("Result: SQL injection logs in on v1 and fails on v2.")
     else:
-        print("Result: demo did not behave as expected (is bank.db seeded?).")
+        print("Result: demo did not behave as expected.")
     return allGood
 
 
 def main(argv):
+    global _demoDbPath
+    if len(argv) not in (1, 3):
+        print("usage: python sqliDemo.py [USERNAME PASSWORD]")
+        return 2
+    _demoDbPath = _createDemoDb()
     try:
-        _connect().close()  # fail early, before any output, if bank.db is missing
         if len(argv) == 3:
             tryBoth(argv[1], argv[2])
             return 0
-        if len(argv) != 1:
-            print("usage: python sqliDemo.py [USERNAME PASSWORD]")
-            return 2
         return 0 if runDemo() else 1
-    except FileNotFoundError as exc:
-        print(exc)
-        return 2
+    finally:
+        path, _demoDbPath = _demoDbPath, None
+        _removeDemoDb(path)
 
 
 if __name__ == "__main__":

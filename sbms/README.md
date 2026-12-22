@@ -25,15 +25,19 @@ This is an educational prototype, not production banking software.
 
 | File | Purpose |
 | --- | --- |
-| `protocol.py` | Message framing: 4-byte length + JSON (shared) |
+| `protocol.py` | Message framing: 4-byte length + plain JSON or AES-256-GCM (shared) |
 | `security.py` | Hashing, TOTP, AES, RSA helpers (shared) |
 | `setupKeys.py` | Creates the `keys/` folder (bank key pair, database and HMAC keys) |
-| `server.py` | Socket server, sessions, role checks, audit logging |
+| `server.py` | Socket server, sessions, role checks, audit logging (`--plain` / `--secure`) |
 | `database.py` | SQLite layer and schema (`bank.db`) |
 | `seed.py` | Creates the demo users and accounts |
 | `bankHandlers.py` | Banking actions (deposit, withdraw, transfer, ...) |
 | `authHandlers.py` | Login, logout, registerKey and admin actions |
-| `client.py` | Console client with customer, teller and admin menus |
+| `client.py` | Console client with customer, teller and admin menus (`--secure`, `--wire`, `--mock`) |
+| `sqliDemo.py` | Standalone SQL injection vs parameterized query demo (uses a temporary SQLite DB) |
+| `testSecurity.py` | Self-check for `security.py` and `setupKeys.py` |
+| `testDatabaseStage2.py` | Self-check for Stage 2 encrypted/hashed `database.py` and Stage 1 migration |
+| `testChannel.py` | Self-check for the `--secure` RSA-OAEP + AES-256-GCM wire channel |
 | `testFlow.py` | Automatic integration test (Stage 1 + Stage 2 checklists) |
 
 `keys/` and `bank.db` are created locally. **Never commit either one.**
@@ -57,7 +61,8 @@ Run everything from the `sbms/` folder.
 3. **Start the server** (listens on `0.0.0.0:5050`; leave it running):
 
    ```
-   python server.py
+   python server.py            # plain JSON wire framing (default; same as --plain)
+   python server.py --secure   # AES-256-GCM encrypted wire channel
    ```
 
    If it prints a `WARNING` that `bankHandlers` or `authHandlers` was not
@@ -66,11 +71,15 @@ Run everything from the `sbms/` folder.
 4. **Start a client** (connects to `127.0.0.1:5050` by default):
 
    ```
-   python client.py
+   python client.py            # plain wire framing (default)
+   python client.py --secure   # encrypted channel (use with server.py --secure)
    ```
 
-5. **Run the integration test** (server must be running, same folder as `bank.db`
-   and `keys/`):
+   Both sides must match (`--secure` with `--secure`, or plain with plain; plain is
+   the default).
+
+5. **Run the integration test** (server must be running in plain mode, same folder
+   as `bank.db` and `keys/`):
 
    ```
    python testFlow.py                # 127.0.0.1:5050
@@ -80,6 +89,18 @@ Run everything from the `sbms/` folder.
    It prints `PASS`/`FAIL` per check and exits 0 only if all pass. It creates
    uniquely named users each run, so it can be repeated. To start clean, stop the
    server, delete `bank.db`, and run `seed.py` again.
+
+## Running on two machines
+
+1. On the **server machine**, run `python setupKeys.py`, `python seed.py`, and
+   `python server.py` (or `python server.py --secure`), and allow TCP port `5050`
+   through the firewall.
+2. Copy **only** `sbms/keys/bank_public.pem` from the server to `sbms/keys/bank_public.pem`
+   on the **client machine** (`security.py` uses it to verify bank-signed receipts
+   and wrap the `--secure` session key). **Never** copy `bank_private.pem`, `db.key`,
+   or `hmac.key` to client machines.
+3. On the **client machine**, run `python client.py --host <server-ip>` (add
+   `--secure` if the server was started with `--secure`).
 
 ## Demo accounts and one-time codes
 
@@ -156,4 +177,10 @@ Amounts are whole rupees. Accounts are always referred to by `accountNo`.
   `bank.db` and running `seed.py` again.
 * **testFlow says the demo users have no TOTP secret**: run the Stage 2 `seed.py`
   on a fresh `bank.db`.
+* **`BAD_SIGNATURE` on transfers after deleting `bank.db`**: resetting `bank.db`
+  wipes your registered public key on the server while your client still has its
+  old local key file. Use **"Re-create my signing key"** in the client menu to
+  generate and register a new key pair.
+* **Connection closes immediately on first request**: make sure `--secure` vs plain
+  mode matches on both `server.py` and `client.py` (plain is the default).
 * **Locked database**: close other programs that have `bank.db` open.
