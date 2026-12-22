@@ -6,6 +6,7 @@ account owners on ACCESS_DENIED, routes actions to handlers and writes one
 audit row per request.
 """
 
+import argparse
 import importlib
 import secrets
 import socket
@@ -14,13 +15,16 @@ import traceback
 
 try:
     import database
-    from protocol import sendMsg, recvMsg
+    import security
+    from protocol import sendMsg, recvMsg, sendSecure, recvSecure
 except ImportError:
     from . import database
-    from .protocol import sendMsg, recvMsg
+    from . import security
+    from .protocol import sendMsg, recvMsg, sendSecure, recvSecure
 
 HOST = "0.0.0.0"
 PORT = 5050
+SECURE_CHANNEL = False
 
 ERROR_CODES = {
     "BAD_REQUEST",
@@ -248,21 +252,82 @@ def doLogin(data):
 
 # ---------- networking ----------
 
+def acceptSecureHello(conn):
+    """Read and unwrap the initial hello frame; return 32-byte AES key or None."""
+    try:
+        msg = recvMsg(conn)
+    except (ConnectionError, OSError):
+        return None
+    except ValueError:
+        writeAudit(None, None, "hello", None, "BAD_REQUEST")
+        return None
+
+    if (
+        not isinstance(msg, dict)
+        or msg.get("action") != "hello"
+        or not isinstance(msg.get("key"), str)
+        or not msg.get("key")
+    ):
+        writeAudit(None, None, "hello", None, "BAD_REQUEST")
+        return None
+
+    try:
+        key = security.unwrapKey(msg["key"])
+    except Exception:
+        writeAudit(None, None, "hello", None, "BAD_REQUEST")
+        return None
+
+    if not isinstance(key, bytes) or len(key) != 32:
+        writeAudit(None, None, "hello", None, "BAD_REQUEST")
+        return None
+
+    writeAudit(None, None, "hello", None, "OK")
+    return key
+
+
 def serveClient(conn, addr):
     print(f"[server] connected {addr[0]}:{addr[1]}")
     try:
         with conn:
-            while True:
-                try:
-                    req = recvMsg(conn)
-                except (ConnectionError, OSError):
-                    break
-                except ValueError:  # bad JSON or bad UTF-8 in a well-framed message
-                    req = None
-                sendMsg(conn, handleRequest(req))
+            if SECURE_CHANNEL:
+                channelKey = acceptSecureHello(conn)
+                if channelKey is None:
+                    return
+                while True:
+                    try:
+                        req = recvSecure(conn, channelKey)
+                    except (ConnectionError, OSError, ValueError):
+                        break
+                    sendSecure(conn, handleRequest(req), channelKey)
+            else:
+                while True:
+                    try:
+                        req = recvMsg(conn)
+                    except (ConnectionError, OSError):
+                        break
+                    except ValueError:  # bad JSON or bad UTF-8 in a well-framed message
+                        req = None
+                    sendMsg(conn, handleRequest(req))
     except Exception:
         print(f"[server] error with {addr[0]}:{addr[1]}:\n{traceback.format_exc()}")
-    print(f"[server] disconnected {addr[0]}:{addr[1]}")
+    finally:
+        print(f"[server] disconnected {addr[0]}:{addr[1]}")
+
+
+def parseArgs(argv=None):
+    parser = argparse.ArgumentParser(description="SBMS socket server")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--secure",
+        action="store_true",
+        help="Require RSA-OAEP hello handshake and AES-256-GCM encrypted frames",
+    )
+    mode.add_argument(
+        "--plain",
+        action="store_true",
+        help="Use plain length-prefixed JSON frames (default)",
+    )
+    return parser.parse_args(argv)
 
 
 def main(host=HOST, port=PORT):
@@ -271,7 +336,8 @@ def main(host=HOST, port=PORT):
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((host, port))
     listener.listen()
-    print(f"[server] listening on {host}:{port} ({len(handlers)} actions loaded)")
+    modeLabel = "secure" if SECURE_CHANNEL else "plain"
+    print(f"[server] listening on {host}:{port} ({len(handlers)} actions loaded, mode={modeLabel})")
     try:
         while True:
             conn, addr = listener.accept()
@@ -283,4 +349,9 @@ def main(host=HOST, port=PORT):
 
 
 if __name__ == "__main__":
+    args = parseArgs()
+    if args.secure:
+        SECURE_CHANNEL = True
+    elif args.plain:
+        SECURE_CHANNEL = False
     main()
