@@ -1,22 +1,35 @@
-"""SBMS login and admin handlers (Stage 1, basic system).
+"""SBMS login and admin handlers (Stage 2, security controls).
 
-Actions: login, logout, createUser, listUsers, changeRole, viewAuditLog.
-Each handler is def name(session, data) and returns {"ok": True, "data": {...}}
-or {"ok": False, "error": "<CODE>"} as defined in the work plan contract.
-Passwords are plain text at this stage on purpose; the login-security phase
-replaces them with bcrypt hashes.
+Actions: login, logout, createUser, listUsers, changeRole, viewAuditLog,
+registerKey. Each handler is def name(session, data) and returns
+{"ok": True, "data": {...}} or {"ok": False, "error": "<CODE>"}.
+
+Stage 2 adds on top of Stage 1:
+  * bcrypt password hashes (security.hashPassword / checkPassword)
+  * TOTP code at login (OTP_REQUIRED / INVALID_OTP)
+  * lockout: 5 failed logins lock the account for 15 minutes (ACCOUNT_LOCKED)
+  * security alerts for the account owner, delivered and marked read at next login
+  * registerKey: stores the user's RSA public key for transfer signatures
 """
 
-import hmac
+from datetime import datetime, timezone
 
 try:
     import database
+    import security
 except ImportError:
     from . import database
+    from . import security
 
 ROLES = ("customer", "teller", "admin")
 DEFAULT_AUDIT_LIMIT = 100
 MAX_AUDIT_LIMIT = 1000
+
+MAX_FAILED_LOGINS = 5
+LOCKOUT_MINUTES = 15
+MAX_PUBLIC_KEY_CHARS = 4096
+
+_dummyHash = None
 
 
 def ok(data=None):
@@ -45,22 +58,91 @@ def requireAdmin(session):
     return None
 
 
+# ---------- login helpers ----------
+
+def burnPasswordTime(password):
+    """Unknown usernames still pay for one bcrypt check, so response time does
+    not reveal whether a username exists."""
+    global _dummyHash
+    if _dummyHash is None:
+        _dummyHash = security.hashPassword("sbms-timing-dummy")
+    security.checkPassword(password, _dummyHash)
+
+
+def isLocked(user):
+    """True if the user's lockedUntil time (UTC) is still in the future."""
+    value = user.get("lockedUntil")
+    if not value:
+        return False
+    try:
+        until = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        # An unreadable lock time must not unlock the account.
+        return True
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return until > datetime.now(timezone.utc)
+
+
+def failedAttempt(user, reason, errorCode):
+    """Count a failed login, alert the owner, lock at the limit. Returns the response."""
+    userId = user["userId"]
+    database.addAlert(userId, f"Failed login attempt: {reason}.")
+    count = database.recordFailedLogin(userId)
+    if count >= MAX_FAILED_LOGINS:
+        database.lockUser(userId, LOCKOUT_MINUTES)
+        database.resetFailedLogins(userId)  # counter starts fresh once the lock ends
+        database.addAlert(
+            userId,
+            f"Account locked for {LOCKOUT_MINUTES} minutes after "
+            f"{MAX_FAILED_LOGINS} failed login attempts.",
+        )
+        return fail("ACCOUNT_LOCKED")
+    return fail(errorCode)
+
+
 # ---------- login / logout ----------
 
 def login(session, data):
-    """Any caller. data: username, password. Returns userId, role (server adds session)."""
+    """Any caller. data: username, password, otp. Returns userId, role, alerts
+    (server adds session)."""
     username = data.get("username")
     password = data.get("password")
+    otp = data.get("otp")
     if not isNonEmptyStr(username) or not isinstance(password, str):
+        return fail("BAD_REQUEST")
+    if otp is not None and not isinstance(otp, str):
         return fail("BAD_REQUEST")
 
     user = database.getUserByUsername(username)
-    # Same error for unknown user and wrong password so usernames cannot be probed.
     if user is None:
+        burnPasswordTime(password)
         return fail("INVALID_LOGIN")
-    if not hmac.compare_digest(user["password"].encode("utf-8"), password.encode("utf-8")):
+
+    # Locked accounts refuse every attempt, even with the right password and code.
+    if isLocked(user):
+        return fail("ACCOUNT_LOCKED")
+
+    if not security.checkPassword(password, user["password"]):
+        return failedAttempt(user, "wrong password", "INVALID_LOGIN")
+
+    otp = (otp or "").strip()
+    if otp == "":
+        return fail("OTP_REQUIRED")  # no code sent: not counted as a failure
+
+    secret = user.get("totpSecret")
+    if not secret:
+        print(f"[auth] user '{username}' has no TOTP secret; refusing login")
         return fail("INVALID_LOGIN")
-    return ok({"userId": user["userId"], "role": user["role"]})
+    if not security.checkTotp(secret, otp):
+        return failedAttempt(user, "wrong or expired one-time code", "INVALID_OTP")
+
+    database.resetFailedLogins(user["userId"])
+    alerts = [
+        {"message": a["message"], "createdAt": a["createdAt"]}
+        for a in database.popAlerts(user["userId"])
+    ]
+    return ok({"userId": user["userId"], "role": user["role"], "alerts": alerts})
 
 
 def logout(session, data):
@@ -73,7 +155,8 @@ def logout(session, data):
 # ---------- admin actions ----------
 
 def createUser(session, data):
-    """Admin only. data: username, password, role. Returns userId."""
+    """Admin only. data: username, password, role. Returns userId, otpSecret
+    (shown once, for the authenticator app)."""
     denied = requireAdmin(session)
     if denied:
         return denied
@@ -88,7 +171,10 @@ def createUser(session, data):
         userId = database.createUser(username, password, role)
     except ValueError:
         return fail("DUPLICATE_USER")
-    return ok({"userId": userId})
+
+    otpSecret = security.newTotpSecret()
+    database.setTotpSecret(userId, otpSecret)
+    return ok({"userId": userId, "otpSecret": otpSecret})
 
 
 def listUsers(session, data):
@@ -96,7 +182,11 @@ def listUsers(session, data):
     denied = requireAdmin(session)
     if denied:
         return denied
-    return ok({"users": database.listUsers()})
+    users = [
+        {"userId": u["userId"], "username": u["username"], "role": u["role"]}
+        for u in database.listUsers()
+    ]
+    return ok({"users": users})
 
 
 def changeRole(session, data):
@@ -131,6 +221,33 @@ def viewAuditLog(session, data):
     return ok({"entries": database.getAuditLog(limit)})
 
 
+# ---------- key registration ----------
+
+def isValidPublicKeyPem(pem):
+    """True if pem is a PEM RSA public key of at least 2048 bits."""
+    if not isinstance(pem, str) or not pem.strip() or len(pem) > MAX_PUBLIC_KEY_CHARS:
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+        key = load_pem_public_key(pem.encode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(key, rsa.RSAPublicKey) and key.key_size >= 2048
+
+
+def registerKey(session, data):
+    """Any logged-in user. data: publicKey (PEM text). Replaces the stored key."""
+    if not isinstance(session, dict):
+        return fail("NOT_LOGGED_IN")
+    publicKey = data.get("publicKey")
+    if not isValidPublicKeyPem(publicKey):
+        return fail("BAD_REQUEST")
+    database.setPublicKey(session["userId"], publicKey)
+    return ok()
+
+
 authHandlers = {
     "login": login,
     "logout": logout,
@@ -138,4 +255,5 @@ authHandlers = {
     "listUsers": listUsers,
     "changeRole": changeRole,
     "viewAuditLog": viewAuditLog,
+    "registerKey": registerKey,
 }
