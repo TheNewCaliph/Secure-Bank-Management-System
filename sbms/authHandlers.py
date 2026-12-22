@@ -168,7 +168,7 @@ def createUser(session, data):
         return fail("BAD_REQUEST")
 
     try:
-        userId = database.createUser(username, security.hashPassword(password), role)
+        userId = database.createUser(username, password, role)
     except ValueError:
         return fail("DUPLICATE_USER")
 
