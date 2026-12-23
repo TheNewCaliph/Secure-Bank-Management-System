@@ -128,49 +128,13 @@ def _migrateAccounts(conn):
 
         conn.execute("DROP TABLE accounts;")
         conn.execute("ALTER TABLE accounts_stage2 RENAME TO accounts;")
-    else:
-        rows = conn.execute(
-            "SELECT accountId, accountNo, cnic, balance, accountKey FROM accounts;"
-        ).fetchall()
-        for row in rows:
-            accountNo = (
-                security.decryptField(row["accountNo"])
-                if _isEncryptedField(row["accountNo"])
-                else row["accountNo"]
-            )
-            cnic = (
-                security.decryptField(row["cnic"])
-                if _isEncryptedField(row["cnic"])
-                else row["cnic"]
-            )
-            balance = (
-                security.decryptField(row["balance"])
-                if _isEncryptedField(row["balance"])
-                else str(row["balance"])
-            )
-            accountKey = row["accountKey"]
-            if not accountKey:
-                accountKey = security.lookupKey(accountNo)
-            conn.execute(
-                """
-                UPDATE accounts
-                SET accountNo = ?, cnic = ?, balance = ?, accountKey = ?
-                WHERE accountId = ?;
-                """,
-                (
-                    security.encryptField(accountNo),
-                    security.encryptField(cnic),
-                    security.encryptField(balance),
-                    accountKey,
-                    row["accountId"],
-                ),
-            )
 
 
 def _migrateTransactions(conn):
     columns = _tableColumns(conn, "transactions")
-    if "hash" not in columns:
-        conn.execute("ALTER TABLE transactions ADD COLUMN hash TEXT;")
+    if "hash" in columns:
+        return
+    conn.execute("ALTER TABLE transactions ADD COLUMN hash TEXT;")
     rows = conn.execute(
         """
         SELECT seq, type, srcAccount, dstAccount, amount, createdAt, hash
